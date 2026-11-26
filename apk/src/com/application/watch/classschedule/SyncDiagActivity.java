@@ -69,6 +69,8 @@ public class SyncDiagActivity extends Activity {
     private boolean running;
     /** 本轮结论原料：用来拼那句人话 */
     private boolean a1Ok, b1Ok;
+    /** B1 的"注意"态：服务已受理但没响应（健康开着、还没连上手环就是这个样子） */
+    private boolean b1Warn;
     private int b2OkCount = -1;
 
     interface Cb { void done(int status, String detail); }
@@ -353,7 +355,7 @@ public class SyncDiagActivity extends Activity {
         }
         running = true;
         round++;
-        a1Ok = b1Ok = false;
+        a1Ok = b1Ok = b1Warn = false;
         b2OkCount = -1;
         list.removeAllViews();
         report.setLength(0);
@@ -397,7 +399,10 @@ public class SyncDiagActivity extends Activity {
         p.run(new Cb() {
             @Override public void done(int status, String detail) {
                 if (p.name.startsWith("A1")) a1Ok = status == OK;
-                else if (p.name.startsWith("B1")) b1Ok = status == OK;
+                else if (p.name.startsWith("B1")) {
+                    b1Ok = status == OK;
+                    b1Warn = status == WARN;
+                }
                 else if (p.name.startsWith("B2")) b2OkCount = detail.split(" OK ", -1).length - 1;
                 String color = status == OK ? "#81C784" : (status == FAIL ? "#E57373" : "#FFB74D");
                 row.setTextColor(Color.parseColor(color));
@@ -417,7 +422,19 @@ public class SyncDiagActivity extends Activity {
         if (!a1Ok) {
             return "手机上没有找到「小米运动健康」。\n去应用商店搜它、装上，再回来检测。";
         }
+        if (b2OkCount > 0) {
+            // B2 才是真实链路。B1 是我们自己 bindService(flags=0) 探活后立刻 unbind，
+            // 会和小米健康的绑定计数打架，偶发"已受理但 4 秒无回调"——那是探针副作用，
+            // 不是故障。只要 B2 通了，就不许对用户说"还没准备好"。
+            return "一切正常，可以回去连手环了。";
+        }
         if (!b1Ok) {
+            // 「健康开着、但服务还没响应」和「压根没开」是两回事，绝不能共用一句
+            // "没开着" —— 用户明明开着，我们却让他去开，这是最伤口碑的那种错。
+            if (b1Warn) {
+                return "「小米运动健康」开着，但还没准备好。\n在手环上看一眼是不是显示「已连接」；"
+                        + "连上了就再点一次检测。\n还是这样，就让本 App 重启一次（会自己回来）。";
+            }
             return "「小米运动健康」现在没开着。\n去桌面点开它，等手环上显示「已连接」，"
                     + "再回来点「跑一轮检测」。\n这一步重启本 App 没有用，别重启。";
         }
