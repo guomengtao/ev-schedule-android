@@ -177,6 +177,13 @@ public class BandActivity extends Activity {
                 startActivity(new Intent(BandActivity.this, DebugActivity.class));
             }
         });
+        // 深度自检：把"猜"换成"测"。逐步探针 + 刷新测试 + SDK 状态转储，
+        // 结果可截图可复制，用户不必接电脑也能取证（v0.6.92 起内置）。
+        addMenuItem(panel, pw, "连接深度自检", "逐项探测小米健康/手环/刷新机制，可复制结果", Ui.TEXT, new Runnable() {
+            @Override public void run() {
+                startActivity(new Intent(BandActivity.this, SyncDiagActivity.class));
+            }
+        });
 
         panel.measure(View.MeasureSpec.UNSPECIFIED, View.MeasureSpec.UNSPECIFIED);
         int[] loc = new int[2];
@@ -766,6 +773,19 @@ public class BandActivity extends Activity {
             }
         });
         card.addView(link);
+
+        // 二级排障：上一步（DebugActivity）答不出"为什么重检无效"时，进深度自检
+        TextView diag = Ui.textLh(this, "还是连不上？连接深度自检", Ui.SP_MICRO, Ui.MUTED,
+                false, Ui.LH_MICRO);
+        diag.setGravity(android.view.Gravity.CENTER);
+        diag.setPadding(0, Ui.dp(this, Ui.GAP_SM), 0, 0);
+        diag.setClickable(true);
+        diag.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                startActivity(new Intent(BandActivity.this, SyncDiagActivity.class));
+            }
+        });
+        card.addView(diag);
         return card;
     }
 

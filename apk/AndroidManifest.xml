@@ -115,6 +115,11 @@
         <activity android:name="com.application.watch.classschedule.DebugActivity"
             android:exported="true"
             android:windowSoftInputMode="stateAlwaysHidden|adjustResize" />
+        <!-- 连接深度自检页：v0.6.92 起内置，exported 便于 adb 直接拉起取证据 -->
+        <activity android:name="com.application.watch.classschedule.SyncDiagActivity"
+            android:exported="true"
+            android:label="连接详细排查"
+            android:windowSoftInputMode="stateAlwaysHidden|adjustResize" />
         <activity android:name="com.application.watch.classschedule.ConnLogActivity"
             android:exported="true"
             android:windowSoftInputMode="stateAlwaysHidden|adjustResize" />

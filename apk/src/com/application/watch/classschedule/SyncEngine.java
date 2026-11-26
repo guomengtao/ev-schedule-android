@@ -1227,7 +1227,7 @@ public final class SyncEngine {
         // 重新连接：清掉上一次"等待用户选设备"的残留状态
         pendingDevices = null;
         pendingSteps = null;
-        failStep = 0;
+        failStep = 0; step1Retried = false;
         failDetail = "";
         Stats.connectStart(ctx);
         final String[] labels = {"看看小米运动健康在不在", "找找你的手环", "请手环点个同意", "打开手环上的课程表"};
@@ -1398,7 +1398,62 @@ public final class SyncEngine {
         return "小米运动健康还没准备好。打开它，再点一次；还不行就用兑换码";
     }
 
-    // 步骤 1：穿戴服务
+        // ===== 精确重置穿戴 SDK 绑定（2026-11-25 实机定位后新增）=====
+    // 实测：进程首次创建时小米健康未运行，SDK 内 bindService 被系统受理但服务没起来，
+    // 于是静态单例里留下"已发起绑定(d=true)、binder 为空(f=null)"的中间态；此后 SDK
+    // 入口 if (f != null || d) return; 直接短路，永远不再重绑，onServiceDisconnected 也
+    // 不会触发 —— 这就是"重检永远同一结论、只有杀进程才能恢复"的真因。
+    // 杀进程之所以有效，本质是把 static 单例清零；这里把该动作精准化，不需要重启 App。
+    private boolean step1Retried;
+
+    private void resetWearableBinding() {
+        try {
+            Class<?> c = Class.forName("com.xiaomi.xms.wearable.d");
+            java.lang.reflect.Field holder = null;
+            for (java.lang.reflect.Field f : c.getDeclaredFields()) {
+                if (java.lang.reflect.Modifier.isStatic(f.getModifiers()) && f.getType() == c) {
+                    holder = f;
+                    break;
+                }
+            }
+            if (holder == null) {
+                android.util.Log.d("EVProbe", "resetWearableBinding: 未找到静态单例字段");
+                return;
+            }
+            holder.setAccessible(true);
+            Object inst = holder.get(null);
+            if (inst != null) {
+                for (java.lang.reflect.Field f : c.getDeclaredFields()) {
+                    if (java.lang.reflect.Modifier.isStatic(f.getModifiers())) continue;
+                    if (android.content.ServiceConnection.class.isAssignableFrom(f.getType())) {
+                        f.setAccessible(true);
+                        Object conn = f.get(inst);
+                        if (conn instanceof android.content.ServiceConnection) {
+                            try { ctx.unbindService((android.content.ServiceConnection) conn); } catch (Throwable ignored) { }
+                        }
+                    }
+                }
+            }
+            holder.set(null, null);
+            android.util.Log.i("EVProbe", "resetWearableBinding: 已清空穿戴SDK单例");
+        } catch (Throwable t) {
+            android.util.Log.d("EVProbe", "resetWearableBinding 失败: " + t);
+        }
+    }
+
+    /** 第 1 步失败时重置一次并重试；返回 true 表示已接管，调用方不要再 finish。 */
+    private boolean resetAndRetry(final Steps s, final String[] labels, final int[] states, final String[] details) {
+        if (step1Retried) return false;
+        step1Retried = true;
+        resetWearableBinding();
+        android.util.Log.d("EVProbe", "step1 失败 -> 重置SDK单例后重试一次");
+        new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(new Runnable() {
+            @Override public void run() { stepService(s, labels, states, details); }
+        }, 400L);
+        return true;
+    }
+
+// 步骤 1：穿戴服务
     private void stepService(final Steps s, final String[] labels, final int[] states, final String[] details) {
         if (api == null) {
             states[0] = FAIL;
@@ -1420,16 +1475,33 @@ public final class SyncEngine {
                     .addOnFailureListener(new OnFailureListener() {
                         @Override public void onFailure(Exception e) {
                             states[0] = FAIL;
-                            details[0] = humanize(e);
+                            // 2026-11-25 自检页实测：小米健康没开时，SDK 报的是 "not bond"，
+                            // 翻译过来是"手机还没和手环配对"——这是**假的**。手环配对着呢，
+                            // 只是对方 App 没开。照旧文案走，用户会跑去重新配对，白折腾一轮。
+                            boolean healthUp = miHealthServiceAlive();
+                            details[0] = healthUp ? humanize(e) : "小米运动健康没开着";
                             emit(s, labels, states, details);
+                            if (!healthUp) {
+                                finish(s, false, "先去桌面打开「小米运动健康」，看到手环显示「已连接」，"
+                                        + "再回来点重试。这时候重启本 App 也没用。");
+                                return;
+                            }
+                            if (resetAndRetry(s, labels, states, details)) return;
                             finish(s, false, hintFor(e));
                         }
                     });
         } catch (Throwable t) {
             states[0] = FAIL;
-            details[0] = humanize(t);
+            boolean healthUp = miHealthServiceAlive();
+            details[0] = healthUp ? humanize(t) : "小米运动健康没开着";
             emit(s, labels, states, details);
-            finish(s, false, hintFor(t));
+            if (!healthUp) {
+                finish(s, false, "先去桌面打开「小米运动健康」，看到手环显示「已连接」，"
+                        + "再回来点重试。这时候重启本 App 也没用。");
+                return;
+            }
+            if (resetAndRetry(s, labels, states, details)) return;
+                finish(s, false, hintFor(t));
         }
     }
 
@@ -1608,8 +1680,35 @@ public final class SyncEngine {
 
     // ======================= 单步动作（调试页用） =======================
 
-    public void step1Service(final Cb cb) {
-        final Cb safe = withTimeout(cb, 8000L, serviceDiagnosis(ctx));
+    public void step1Service(final Cb cb) { step1Service(cb, false); }
+
+    /**
+     * 第 1 步：穿戴服务。失败时**精确重置 SDK 静态单例并重试一次**。
+     * 实机定位（2026-11-25）：进程首次创建时小米健康未运行，SDK 的 bindService 被系统受理
+     * 但服务没起来，静态单例留下"已发起绑定、binder 为空"的中间态，此后 SDK 入口直接短路，
+     * 永远不再重绑；表现为"重检永远同一结论，只有杀进程才能好"。这里把杀进程的效果精准化。
+     */
+    public void step1Service(final Cb cb, final boolean retried) {
+        // 失败与超时统一走这里：未重试过就重置 SDK 单例并延迟重试一次。
+        // （实机实测：重置后立刻重试会因绑定尚未建立而挂住，必须给它 2.5 秒）
+        final Cb gate = new Cb() {
+            @Override public void on(boolean ok, String msg) {
+                if (ok) { cb.on(true, msg); return; }
+                // 失败先问一句"对方活没活"（2026-11-25 实测）：小米健康没开着时
+                // bindService 直接返回 false，清 SDK 缓存、重启本进程全是白折腾。
+                // 这种情形一步到位讲人话，别让用户陪着我们转两圈。
+                if (!miHealthServiceAlive()) {
+                    android.util.Log.i("EVProbe", "step1 失败且小米健康未运行 -> 不重试不重启，直接引导开 App");
+                    cb.on(false, "小米运动健康没开着");
+                    return;
+                }
+                if (!retried) { retryStep1(cb); return; }
+                // 第 1 档（清单例+重试）无效 → 第 2 档：重启进程。实测最可靠。
+                if (healRestart()) return;
+                cb.on(ok, msg);
+            }
+        };
+        final Cb safe = withTimeout(gate, 8000L, serviceDiagnosis(ctx));
         if (installedMiHealth(ctx) == null) {
             safe.on(false, "还没装小米运动健康");
             return;
@@ -1630,6 +1729,165 @@ public final class SyncEngine {
         } catch (Throwable t) {
             safe.on(false, humanize(t));
         }
+    }
+
+    /** 清空穿戴 SDK 静态单例后重试第 1 步（只做一次）。 */
+    // ===== 第 2 档自愈：重启本进程（2026-11-25 实机结论）=====
+    // 实测三组对照：同一失败态下，只重启本应用 → 4/4 通过；只重启小米健康 → 也 4/4；
+    // 而仅清空 SDK 静态单例（第 1 档）→ 仍 not bond。说明僵尸绑定记录在小米健康侧，
+    // 只有 binder 死亡才会被清理。杀掉自己是最接近、也最可靠的无权限解法。
+    private static final String HEAL_PREF = "ev_sync_heal";
+    private static final String K_HEAL_AT = "last_heal_at";
+    private static final String K_HEAL_PENDING = "heal_pending";
+    /** 冷却：太短会在用户来回切页时反复自杀；12 秒足以覆盖"开健康→切回来"的操作节奏。 */
+    private static final long HEAL_MIN_INTERVAL_MS = 12000L;
+
+    /** 重启后是否需要立刻自动重连一次（跨进程保存）。 */
+    public boolean healPending() {
+        try {
+            return ctx.getSharedPreferences(HEAL_PREF, 0).getBoolean(K_HEAL_PENDING, false);
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    public void clearHealPending() {
+        try {
+            ctx.getSharedPreferences(HEAL_PREF, 0).edit().remove(K_HEAL_PENDING).apply();
+        } catch (Throwable ignored) { }
+    }
+
+    /**
+     * 小米运动健康的穿戴服务此刻在不在运行？—— 用 flags=0 直接 bind 试探，最硬的证据。
+     * 返回 false = 小米健康压根没开着（服务没起）。此时重启本 App 一万次也没用，
+     * 所以它不是"想不想重启"的问题，而是重启**有没有意义**的问题 —— 自愈的重启闸门。
+     * flags 必须为 0：带 BIND_AUTO_CREATE 会把小米健康顺手拉起来，判断就失真了。
+     */
+    /** 探活结果缓存 2 秒：用户连点重试时不必每次都 bindService，少打扰小米健康。 */
+    private long aliveAt;
+    private boolean aliveVal;
+
+    public boolean miHealthServiceAlive() { return miHealthServiceAlive(false); }
+
+    /**
+     * @param force true=跳过缓存取实时值。自愈重启前**必须**用实时值——
+     *              拿一个 2 秒前的旧结果去决定"要不要杀了自己"，风险不对称。
+     */
+    public boolean miHealthServiceAlive(boolean force) {
+        long now0 = android.os.SystemClock.elapsedRealtime();
+        if (!force && now0 - aliveAt < 2000L) return aliveVal;
+        aliveAt = now0;
+        String pkg = installedMiHealth(ctx);
+        if (pkg == null) return aliveVal = false;
+        String svc = null;
+        try {
+            android.content.pm.PackageInfo pi = ctx.getPackageManager()
+                    .getPackageInfo(pkg, android.content.pm.PackageManager.GET_SERVICES);
+            if (pi.services != null) {
+                for (android.content.pm.ServiceInfo si : pi.services) {
+                    String n = si.name == null ? "" : si.name.toLowerCase();
+                    if (n.contains("wearable") || n.contains("xms")) { svc = si.name; break; }
+                }
+            }
+        } catch (Throwable t) {
+            android.util.Log.i("EVProbe", "miHealthServiceAlive 查服务失败: " + t);
+            return false;
+        }
+        if (svc == null) return false;
+        final android.content.ServiceConnection conn = new android.content.ServiceConnection() {
+            @Override public void onServiceConnected(android.content.ComponentName n, android.os.IBinder b) { }
+            @Override public void onServiceDisconnected(android.content.ComponentName n) { }
+        };
+        boolean alive = false;
+        try {
+            android.content.Intent it = new android.content.Intent();
+            it.setComponent(new android.content.ComponentName(pkg, svc));
+            alive = ctx.bindService(it, conn, 0);
+        } catch (Throwable t) {
+            alive = false;
+        }
+        if (alive) {
+            try { ctx.unbindService(conn); } catch (Throwable ignored) { }
+        }
+        aliveVal = alive;
+        android.util.Log.i("EVProbe", "miHealthServiceAlive=" + alive + " svc=" + svc);
+        return alive;
+    }
+
+    private static final String K_HEAL_WIN = "heal_win_start";
+    private static final String K_HEAL_CNT = "heal_win_count";
+    /** 滑动窗口 10 分钟、最多 3 次：再多就是"我们救不了"，该让用户看见提示而不是看它闪。 */
+    private static final long HEAL_WINDOW_MS = 600000L;
+    private static final int HEAL_MAX_PER_WINDOW = 3;
+
+    /**
+     * 预约拉起自身并杀掉本进程。
+     * 用 AlarmManager 而不是直接 startActivity：killProcess 紧跟 startActivity 会连带把刚
+     * 拉起的页面杀掉；Alarm 由系统托管，进程死后才投递，才能拿到一个干净的新进程。
+     * @return true=已安排重启，调用方不要再回调（进程即将被替换）
+     */
+    private boolean healRestart() {
+        try {
+            // 闸门①（2026-11-25 实测）：小米健康的穿戴服务没在运行 → 重启本应用毫无意义。
+            // 实测那一组结果就是 bindService=false + 五次 not bond，杀自己一万次也还是这样。
+            // 宁可原地不动给提示，也绝不让用户看 App 反复自杀。
+            if (!miHealthServiceAlive(true)) {
+                android.util.Log.i("EVProbe", "healRestart 放弃：小米健康服务未运行，重启无意义");
+                return false;
+            }
+            android.content.SharedPreferences sp = ctx.getSharedPreferences(HEAL_PREF, 0);
+            long now = System.currentTimeMillis();
+            if (now - sp.getLong(K_HEAL_AT, 0L) < HEAL_MIN_INTERVAL_MS) {
+                android.util.Log.i("EVProbe", "healRestart 跳过：12s 冷却内");
+                return false;
+            }
+            // 闸门②：10 分钟内最多 3 次。超了说明连续失败不是僵尸绑定，重启治不好。
+            long winStart = sp.getLong(K_HEAL_WIN, 0L);
+            int winCnt = sp.getInt(K_HEAL_CNT, 0);
+            if (winStart == 0L || now - winStart > HEAL_WINDOW_MS) { winStart = now; winCnt = 0; }
+            if (winCnt >= HEAL_MAX_PER_WINDOW) {
+                android.util.Log.i("EVProbe", "healRestart 跳过：10 分钟内已重启 " + winCnt + " 次");
+                return false;
+            }
+            android.content.Intent it = ctx.getPackageManager()
+                    .getLaunchIntentForPackage(ctx.getPackageName());
+            if (it == null) {
+                return false;
+            }
+            it.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK
+                    | android.content.Intent.FLAG_ACTIVITY_CLEAR_TASK);
+            int flags = android.app.PendingIntent.FLAG_UPDATE_CURRENT;
+            if (android.os.Build.VERSION.SDK_INT >= 23) {
+                flags |= android.app.PendingIntent.FLAG_IMMUTABLE;
+            }
+            android.app.PendingIntent pi = android.app.PendingIntent.getActivity(ctx, 0x5E11, it, flags);
+            android.app.AlarmManager am = (android.app.AlarmManager)
+                    ctx.getSystemService(android.content.Context.ALARM_SERVICE);
+            if (am == null) {
+                return false;
+            }
+            sp.edit().putLong(K_HEAL_AT, now).putBoolean(K_HEAL_PENDING, true)
+                    .putLong(K_HEAL_WIN, winStart).putInt(K_HEAL_CNT, winCnt + 1).apply();
+            am.set(android.app.AlarmManager.RTC, now + 600L, pi);
+            android.util.Log.i("EVProbe", "healRestart: 重置无效，重启进程重建绑定");
+            main.postDelayed(new Runnable() {
+                @Override public void run() {
+                    android.os.Process.killProcess(android.os.Process.myPid());
+                }
+            }, 200L);
+            return true;
+        } catch (Throwable t) {
+            android.util.Log.i("EVProbe", "healRestart 失败: " + t);
+            return false;
+        }
+    }
+
+    private void retryStep1(final Cb cb) {
+        resetWearableBinding();
+        android.util.Log.i("EVProbe", "step1 失败 -> 重置SDK单例后重试");
+        main.postDelayed(new Runnable() {
+            @Override public void run() { step1Service(cb, true); }
+        }, 500L);
     }
 
     /** 步骤 2：查已连接设备。⚠️ 必须带超时——小米运动健康偶尔不回调（蓝牙断/手环 USB 调试模式），
