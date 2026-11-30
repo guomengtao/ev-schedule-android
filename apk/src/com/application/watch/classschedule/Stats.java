@@ -267,6 +267,41 @@ public final class Stats {
     }
 
     /**
+     * 供「写云端锚点」这类**不可降级**的场景使用：缓存命中直接返回，未命中则**同步探测一次**再返回。
+     *
+     * <p>为什么必须同步：{@link #probeWatchMacAsync} 是异步的，首次开通时很可能还没跑完，
+     * 而云端 watch_key 一旦落到 "uuid:..." 就会永久固化（服务端只按锚点聚合，不会自动改写），
+     * 导致这只手环在后台永远无法按 MAC 归并。宁可多花一次 bonding 列表读取（毫秒级、不扫描、不弹窗），
+     * 也不要退化成 uuid。
+     *
+     * <p>仍取不到（mac_random 机型 / 未配对）时返回空串，由调用方退化并打失败标记。
+     */
+    public static String watchMacOrProbe(Context c) {
+        String hit = watchMac(c);
+        if (hit.length() > 0) return hit;
+        try {
+            ensureWatchMac(c, "");
+            String again = watchMac(c);
+            if (again.length() > 0) return again;
+        } catch (Throwable ignored) {
+        }
+        try {
+            sp(c).edit().putLong("watch_mac_fallback_at", System.currentTimeMillis()).apply();
+        } catch (Throwable ignored) {
+        }
+        return "";
+    }
+
+    /** 云端锚点退化为 uuid 的时间戳（0 = 从未退化），供后台判断「这只手环拿不到 MAC」。 */
+    public static long macFallbackAt(Context c) {
+        try {
+            return sp(c).getLong("watch_mac_fallback_at", 0L);
+        } catch (Throwable t) {
+            return 0L;
+        }
+    }
+
+    /**
      * 懒探测并缓存 MAC。两个调用点：
      * {@link #cacheWatchDeviceId}（手环回 deviceId 时）与 {@link #probeWatchMacAsync}（连接就绪时）。
      *

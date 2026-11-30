@@ -186,12 +186,16 @@ public final class CloudSyncWorker {
      */
     /**
      * 云端 watch_key = 这只手环的稳定锚点。
-     * 优先 "mac:XX:XX:..."（Stats 缓存，零探测），退化 "uuid:<deviceId>"。
+     * 优先 "mac:XX:XX:..."，退化 "uuid:<deviceId>"。
      * 两者都带前缀，服务端和人都能一眼看出这条数据挂在哪类锚上。
+     *
+     * 2026-11-30 修正（本单）：原先只读 Stats 缓存（零探测），而 MAC 探测是异步的 ——
+     * 首次开通时缓存很可能还空着，于是锚点固化成 uuid，之后永不改写。
+     * 现改为 watchMacOrProbe：缓存空时**同步探测一次**，把 uuid 退化压到真正拿不到 MAC 的机型。
      */
     static String anchorOf(android.content.Context c, ScheduleStore.Schedule s) {
         String mac = "";
-        try { mac = Stats.watchMac(c); } catch (Throwable ignored) { }
+        try { mac = Stats.watchMacOrProbe(c); } catch (Throwable ignored) { }
         if (mac != null && mac.length() > 0) {
             return "mac:" + mac.toUpperCase(java.util.Locale.US);
         }
